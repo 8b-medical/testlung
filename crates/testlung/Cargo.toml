@@ -1,0 +1,28 @@
+[package]
+name = "testlung"
+description = "Unofficial driver for Michigan Instruments test lungs with the PneuView serial interface: frames, unit conversion, filtering, and .pvl volume calibration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["test-lung", "ventilator", "serial", "pneumatics"]
+categories = ["hardware-support", "science"]
+readme = "../../README.md"
+
+[features]
+default = ["serial"]
+# Open a lung on a serial port with the `serialport` crate. Without it, bring your own
+# `Read + Write` transport.
+serial = ["dep:serialport"]
+
+[[example]]
+name = "stream"
+required-features = ["serial"]
+
+[dependencies]
+serialport = { version = "4.10", default-features = false, optional = true }
+thiserror = "2"
+
+[lints]
+workspace = true

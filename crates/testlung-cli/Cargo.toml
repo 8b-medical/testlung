@@ -1,0 +1,22 @@
+[package]
+name = "testlung-cli"
+description = "Command-line tool for the testlung crate: stream a test lung to CSV, check a .pvl file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "testlung"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = "3.5"
+testlung = { path = "../testlung" }
+
+[lints]
+workspace = true
