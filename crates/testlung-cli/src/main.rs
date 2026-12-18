@@ -1,4 +1,4 @@
-//! `testlung`: stream a test lung to CSV, or check a `.pvl` file.
+//! `testlung`: stream a test lung to CSV, serve its API, or check a `.pvl` file.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use testlung::{Calibration, CheckCode, ComplianceSetting, LungSensor, Processor, Zero};
+use testlung_server::connection::{self, RFC2217_PORT};
+use testlung_server::{Connection, DEFAULT_PORT, Engine, Store};
 
 #[derive(Parser)]
 #[command(version, about = "Unofficial tool for Michigan Instruments test lungs with the PneuView serial interface")]
@@ -26,9 +28,8 @@ enum Command {
     /// 0 V) and adds pressures. With --pvl too, adds volume. Bad frames are reported on
     /// stderr and skipped.
     Stream {
-        /// Serial port, such as COM3 or /dev/ttyUSB0.
-        #[arg(long)]
-        port: String,
+        #[command(flatten)]
+        link: LinkArgs,
         /// The lung's check code: four numbers, optionally after the serial number,
         /// e.g. "SL01234 40000 40000 28000 2500".
         #[arg(long)]
@@ -49,6 +50,29 @@ enum Command {
         #[arg(long)]
         seconds: Option<f64>,
     },
+    /// Serve the HTTP and WebSocket API on this machine's loopback until Ctrl+C.
+    ///
+    /// GET /api lists the endpoints. Settings (connection, check code, .pvl file,
+    /// compliance) are set through the API and saved to --settings.
+    Serve {
+        /// Port on 127.0.0.1.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        listen_port: u16,
+        /// Save settings to this JSON file (and load them at start). Without it, settings
+        /// last until the server stops.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// A browser origin allowed to call the API, such as http://localhost:8080. Repeat
+        /// for more. Requests without an Origin header (scripts, curl) are always allowed.
+        #[arg(long = "origin")]
+        origins: Vec<String>,
+        /// Connect at start, to this lung or (with --saved) the saved connection.
+        #[command(flatten)]
+        link: OptionalLinkArgs,
+        /// Connect at start using the connection in --settings.
+        #[arg(long, conflicts_with_all = ["port", "rfc2217", "ssh"])]
+        saved: bool,
+    },
     /// Print volume against lung pressure from a .pvl file, for checking it.
     Volume {
         /// The .pvl file.
@@ -60,6 +84,56 @@ enum Command {
         #[arg(long, num_args = 1.., default_values_t = [5.0, 10.0, 20.0, 40.0])]
         pressure: Vec<f64>,
     },
+}
+
+/// Where the lung is. One of these is required.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct LinkArgs {
+    /// Serial port, such as COM3 or /dev/ttyUSB0.
+    #[arg(long)]
+    port: Option<String>,
+    /// RFC 2217 serial server (such as ser2net), host:port.
+    #[arg(long)]
+    rfc2217: Option<String>,
+    /// RFC 2217 server on another machine's loopback, through `ssh -L` (user@host).
+    #[arg(long)]
+    ssh: Option<String>,
+    /// The RFC 2217 server's port on the --ssh machine.
+    #[arg(long, default_value_t = RFC2217_PORT, requires = "ssh")]
+    remote_port: u16,
+}
+
+/// Where the lung is, if anywhere yet.
+#[derive(Args)]
+#[group(required = false, multiple = false)]
+struct OptionalLinkArgs {
+    /// Serial port, such as COM3 or /dev/ttyUSB0.
+    #[arg(long)]
+    port: Option<String>,
+    /// RFC 2217 serial server (such as ser2net), host:port.
+    #[arg(long)]
+    rfc2217: Option<String>,
+    /// RFC 2217 server on another machine's loopback, through `ssh -L` (user@host).
+    #[arg(long)]
+    ssh: Option<String>,
+    /// The RFC 2217 server's port on the --ssh machine.
+    #[arg(long, default_value_t = RFC2217_PORT, requires = "ssh")]
+    remote_port: u16,
+}
+
+fn connection(
+    port: Option<String>,
+    rfc2217: Option<String>,
+    ssh: Option<String>,
+    remote_port: u16,
+) -> Option<Connection> {
+    match (port, rfc2217, ssh) {
+        (Some(port), _, _) => Some(Connection::Serial { port }),
+        (_, Some(address), _) => Some(Connection::Rfc2217 { address }),
+        (_, _, Some(destination)) => Some(Connection::Ssh { destination, remote_port }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -77,7 +151,9 @@ fn parse_setting(s: &str) -> Result<ComplianceSetting, String> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Stream { port, check_code, pvl, compliance, lung_sensor, zero_frames, seconds } => {
+        Command::Stream { link, check_code, pvl, compliance, lung_sensor, zero_frames, seconds } => {
+            let LinkArgs { port, rfc2217, ssh, remote_port } = link;
+            let link = connection(port, rfc2217, ssh, remote_port).expect("clap requires one");
             let lung_sensor = match lung_sensor {
                 Sensor::V1 => LungSensor::V1,
                 Sensor::V2 => LungSensor::V2,
@@ -88,7 +164,12 @@ fn main() -> Result<()> {
                 }
                 _ => None,
             };
-            stream(&port, check_code, volume, lung_sensor, zero_frames, seconds)
+            stream(&link, check_code, volume, lung_sensor, zero_frames, seconds)
+        }
+        Command::Serve { listen_port, settings, origins, link, saved } => {
+            let OptionalLinkArgs { port, rfc2217, ssh, remote_port } = link;
+            let link = connection(port, rfc2217, ssh, remote_port);
+            serve(listen_port, settings, origins, link, saved)
         }
         Command::Volume { pvl, compliance, pressure } => {
             let cal = Calibration::load(&pvl).with_context(|| format!("loading {}", pvl.display()))?;
@@ -101,8 +182,35 @@ fn main() -> Result<()> {
     }
 }
 
+#[tokio::main]
+async fn serve(
+    listen_port: u16,
+    settings: Option<PathBuf>,
+    origins: Vec<String>,
+    link: Option<Connection>,
+    saved: bool,
+) -> Result<()> {
+    let store = settings.map_or_else(Store::memory, Store::file);
+    let engine = Engine::new(store)?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", listen_port))
+        .await
+        .with_context(|| format!("listening on 127.0.0.1:{listen_port}"))?;
+    eprintln!("testlung API on http://127.0.0.1:{listen_port}/api (Ctrl+C to stop)");
+    if link.is_some() || saved {
+        let e = engine.clone();
+        tokio::task::spawn_blocking(move || e.connect(link)).await?.context("connecting")?;
+    }
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    testlung_server::serve(listener, engine.clone(), &origins, shutdown).await?;
+    // Send the lung its stop command.
+    tokio::task::spawn_blocking(move || engine.disconnect()).await?;
+    Ok(())
+}
+
 fn stream(
-    port: &str,
+    link: &Connection,
     check_code: Option<CheckCode>,
     volume: Option<(Calibration, ComplianceSetting)>,
     lung_sensor: LungSensor,
@@ -116,7 +224,8 @@ fn stream(
     let r = running.clone();
     ctrlc::set_handler(move || r.store(false, Ordering::SeqCst)).context("installing the Ctrl+C handler")?;
 
-    let mut lung = testlung::open(port).with_context(|| format!("opening {port}"))?;
+    let mut link = connection::open(link)?;
+    let lung = &mut link.lung;
     lung.start().context("sending start")?;
     let t0 = Instant::now();
     let deadline = seconds.map(|s| t0 + Duration::from_secs_f64(s));

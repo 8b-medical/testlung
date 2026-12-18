@@ -96,8 +96,8 @@ impl FromStr for Calibration {
             return Err(PvlError::Count(values.len()));
         }
         let mut rows = [[0.0; 4]; ROWS];
-        for (row, chunk) in rows.iter_mut().zip(values.chunks_exact(4)) {
-            row.copy_from_slice(chunk);
+        for (row, chunk) in rows.iter_mut().zip(values.as_chunks::<4>().0) {
+            *row = *chunk;
         }
         Ok(Self { rows })
     }

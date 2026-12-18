@@ -1,7 +1,7 @@
 # testlung
 
-An unofficial Rust library and command-line tool for Michigan Instruments, Inc. test
-lungs that use the PneuView serial interface. It reads the lung's data stream and
+An unofficial Rust library, command-line tool, and desktop app for Michigan Instruments,
+Inc. test lungs that use the PneuView serial interface. It reads the lung's data stream and
 converts it to pressures using the lung's own check code. With the lung's `.pvl`
 calibration file, it also computes volume. For the supported channels on a Model 3600i
 Single Lung, the pressure and volume calculations match PneuView 1.1.6.
@@ -32,6 +32,31 @@ The protocol is written up in [PROTOCOL.md](PROTOCOL.md).
 
 You don't need to open the lung.
 
+## Desktop app
+
+The app shows live pressures and volume, saves your connection, check code, `.pvl` file,
+and compliance setting between runs, and serves the [local API](#api) while it's open.
+Connect to the lung through:
+
+- **Serial port**: a USB-serial adapter on this computer.
+- **RFC 2217**: a serial-over-network (RFC 2217) server such as `ser2net` on another
+  machine, as `host:port`.
+- **SSH**: an RFC 2217 server listening only on another machine's loopback. Give
+  `user@host` and the server's port there (2217 by default). The app runs `ssh -L` for
+  you with your SSH keys (no password prompts).
+
+All channels zero when the app connects, so vent the lung to atmosphere first. The app
+never connects on its own.
+
+Build it with [Bun](https://bun.sh), Rust, and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform:
+
+```sh
+cargo install tauri-cli
+cd app && bun install && cd ../crates/testlung-app
+cargo tauri build
+```
+
 ## Command line
 
 ```sh
@@ -46,7 +71,9 @@ testlung stream --port COM3 --check-code "SL01234 40000 40000 28000 2500" --pvl 
 ```
 
 - `--port` is the serial device: `COM3` on Windows, `/dev/ttyUSB0` on Linux,
-  `/dev/cu.usbserial-…` on macOS.
+  `/dev/cu.usbserial-…` on macOS. For a lung on another machine, use
+  `--rfc2217 host:2217` or `--ssh user@host` instead (see [Desktop app](#desktop-app);
+  add `--remote-port` if the server isn't on 2217).
 - `--compliance` is the lung's compliance setting in L/cmH2O (0.01–0.10), as on its
   compliance scale. It picks the `.pvl` row.
 - `--check-code` takes the serial number and four numbers, or just the four numbers.
@@ -55,11 +82,39 @@ testlung stream --port COM3 --check-code "SL01234 40000 40000 28000 2500" --pvl 
   (cmH2O), high pressure (psi), user input (V), and volume (mL).
 - Bad frames are reported on stderr and skipped. Stop with Ctrl+C, or add `--seconds 60`.
 
+`testlung serve` runs the [API](#api) without the desktop app. Add
+`--settings settings.json` to keep settings between runs, `--port`, `--rfc2217`, or
+`--ssh` (or `--saved`) to connect at start, and `--listen-port` to use a port other than
+7217.
+
 To check a `.pvl` file, print volume at a few pressures:
 
 ```sh
 testlung volume SL01234.pvl --compliance 0.10 --pressure 10 20
 ```
+
+## API
+
+The app and `testlung serve` listen on `http://127.0.0.1:7217`, on this computer only.
+`GET /api` lists the endpoints. For example:
+
+```sh
+curl -X PATCH http://127.0.0.1:7217/api/settings -H 'content-type: application/json' \
+  -d '{"check_code": "SL01234 40000 40000 28000 2500", "compliance": 0.10}'
+curl -X PUT "http://127.0.0.1:7217/api/pvl?name=SL01234.pvl" --data-binary @SL01234.pvl
+curl -X POST http://127.0.0.1:7217/api/connect -H 'content-type: application/json' \
+  -d '{"kind": "serial", "port": "COM3"}'
+# Once connected and zeroed:
+curl http://127.0.0.1:7217/api/latest
+```
+
+`GET /api/stream` is a WebSocket that sends a `status` message on changes and every
+second, and a `sample` message for every frame (100 per second): raw values, filtered
+and unfiltered readings, and volume.
+
+The API only accepts requests addressed to `127.0.0.1` or `localhost`, and browsers only
+from allowed origins (`testlung serve --origin http://localhost:8080`). Scripts and
+`curl` need no origin.
 
 ## Library
 
@@ -99,9 +154,11 @@ loop {
 }
 ```
 
-`Lung` works over any `Read + Write` transport, such as a serial port, a TCP connection
-to a serial server, or a simulator. The `serial` feature, on by default, adds `open` for
-local ports. `Frame::encode` produces frames as the lung sends them, for simulators and
+`Lung::new` works over any `Read + Write` transport, such as a serial port, a raw TCP
+stream, or a simulator. Two features, both on by default, add transports: `serial` adds
+`open` for local ports (with the `serialport` crate), and `rfc2217` adds
+`rfc2217::connect` for RFC 2217 servers such as `ser2net` (no extra dependencies). Turn
+off default features if you don't need local serial ports. `Frame::encode` produces frames as the lung sends them, for simulators and
 tests.
 
 ## Interoperability

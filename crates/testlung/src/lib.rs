@@ -11,7 +11,8 @@
 //! - [`pvl`]: the per-lung `.pvl` calibration file, which turns lung pressure into volume.
 //! - [`Processor`]: all of the above for one stream.
 //! - [`Lung`]: the link to a lung over any `Read + Write` transport, with a serial-port
-//!   backend behind the `serial` feature.
+//!   backend behind the `serial` feature and a network one ([`rfc2217`], for a serial
+//!   server such as `ser2net`) behind the `rfc2217` feature.
 //!
 //! See `PROTOCOL.md` in the repository for the protocol itself.
 //!
@@ -26,6 +27,8 @@ pub mod gains;
 mod lung;
 mod processor;
 pub mod pvl;
+#[cfg(feature = "rfc2217")]
+pub mod rfc2217;
 pub mod units;
 
 pub use frame::{Frame, FrameError};

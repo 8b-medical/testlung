@@ -11,10 +11,13 @@ categories = ["hardware-support", "science"]
 readme = "../../README.md"
 
 [features]
-default = ["serial"]
+default = ["serial", "rfc2217"]
 # Open a lung on a serial port with the `serialport` crate. Without it, bring your own
 # `Read + Write` transport.
 serial = ["dep:serialport"]
+# Reach a lung on a remote serial server over RFC 2217 (for example ser2net). No extra
+# dependencies.
+rfc2217 = []
 
 [[example]]
 name = "stream"

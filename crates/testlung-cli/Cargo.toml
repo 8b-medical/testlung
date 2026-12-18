@@ -1,6 +1,6 @@
 [package]
 name = "testlung-cli"
-description = "Command-line tool for the testlung crate: stream a test lung to CSV, check a .pvl file"
+description = "Command-line tool for the testlung crate: stream a test lung to CSV, serve its API, check a .pvl file"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,8 @@ anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 ctrlc = "3.5"
 testlung = { path = "../testlung" }
+testlung-server = { path = "../testlung-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [lints]
 workspace = true

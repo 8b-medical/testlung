@@ -1,0 +1,26 @@
+[package]
+name = "testlung-app"
+description = "Desktop app for a test lung: live readings, calibration, and the local API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "testlung-app"
+path = "src/main.rs"
+doc = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+tauri = { version = "2", features = [] }
+testlung-server = { path = "../testlung-server" }
+tokio = { version = "1", features = ["net"] }
+
+[lints]
+workspace = true
