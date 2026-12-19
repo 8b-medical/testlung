@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Alert,
   Anchor,
@@ -21,6 +21,7 @@ import {
 } from '@mantine/core';
 import { Api, apiBase, type Connection, type LinkState, type Port, type Sample, type Status } from './api';
 import { Chart, clearHistory, newHistory, pushHistory, Swatch, type Line } from './Chart';
+import { Unit } from './Unit';
 
 const COMPLIANCE = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1];
 const VENT = 'Vent the lung to atmosphere first.';
@@ -57,6 +58,8 @@ export function App() {
   const [apiError, setApiError] = useState<string | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [online, setOnline] = useState(false);
+  // On a phone, the setup cards and the readings take turns.
+  const [setup, setSetup] = useState(false);
   const [sample, setSample] = useState<Sample | null>(null);
   const latest = useRef<Sample | null>(null);
   const history = useMemo(() => newHistory(['proximal', 'lung', 'volume']), []);
@@ -116,27 +119,36 @@ export function App() {
       : null;
 
   return (
-    <AppShell header={{ height: 52 }} navbar={{ width: 340, breakpoint: 0 }} padding="md">
+    <AppShell
+      header={{ height: 52 }}
+      navbar={{ width: 340, breakpoint: 'sm', collapsed: { mobile: !setup } }}
+      padding="md"
+    >
       <AppShell.Header px="md">
         <Group h="100%" justify="space-between" wrap="nowrap">
           <Group gap="sm" wrap="nowrap">
             <Title order={4}>testlung</Title>
-            <Badge color={STATE_COLOR[status.state]} variant="light">
-              {STATE_LABEL[status.state]}
+            <Badge color={online ? STATE_COLOR[status.state] : 'red'} variant="light">
+              {online ? STATE_LABEL[status.state] : 'Offline'}
             </Badge>
-            {status.state === 'streaming' && (
-              <Text size="sm" c="dimmed">
+            {online && status.state === 'streaming' && (
+              <Text size="sm" c="dimmed" visibleFrom="sm">
                 {status.frame_rate_hz.toFixed(1)} frames/s · {status.bad_frames} bad
               </Text>
             )}
           </Group>
-          <ApiLink base={api.base} online={online} />
+          <Group gap="sm" wrap="nowrap">
+            <ApiLink base={api.base} />
+            <Button size="compact-sm" variant="light" hiddenFrom="sm" onClick={() => setSetup(s => !s)}>
+              {setup ? 'Readings' : 'Setup'}
+            </Button>
+          </Group>
         </Group>
       </AppShell.Header>
 
       <AppShell.Navbar p="md" style={{ overflowY: 'auto' }}>
         <Stack gap="md">
-          <ConnectionCard api={api} status={status} />
+          <ConnectionCard api={api} status={status} onConnect={() => setSetup(false)} />
           <LungCard api={api} status={status} />
         </Stack>
       </AppShell.Navbar>
@@ -176,28 +188,26 @@ export function App() {
   );
 }
 
-function ApiLink({ base, online }: { base: string; online: boolean }) {
+function ApiLink({ base }: { base: string }) {
   const url = `${base}/api`;
   return (
-    <Group gap={6} wrap="nowrap">
+    <Group gap={6} wrap="nowrap" visibleFrom="sm">
       <Text size="sm" c="dimmed">
         API
       </Text>
       <Anchor size="sm" href={url} target="_blank" ff="monospace">
         {url}
       </Anchor>
-      {!online && (
-        <Badge color="red" variant="light">
-          Offline
-        </Badge>
+      {/* Browsers only allow copying on HTTPS or this computer's own pages. */}
+      {window.isSecureContext && (
+        <CopyButton value={url}>
+          {({ copied, copy }) => (
+            <Button size="compact-xs" variant="subtle" onClick={copy}>
+              {copied ? 'Copied' : 'Copy'}
+            </Button>
+          )}
+        </CopyButton>
       )}
-      <CopyButton value={url}>
-        {({ copied, copy }) => (
-          <Button size="compact-xs" variant="subtle" onClick={copy}>
-            {copied ? 'Copied' : 'Copy'}
-          </Button>
-        )}
-      </CopyButton>
     </Group>
   );
 }
@@ -218,8 +228,12 @@ function useAction() {
 
 type Kind = Connection['kind'];
 
-function ConnectionCard({ api, status }: { api: Api; status: Status }) {
+const describe = (c: Connection) =>
+  c.kind === 'serial' ? c.port : c.kind === 'rfc2217' ? c.address : `${c.destination} port ${c.remote_port}`;
+
+function ConnectionCard({ api, status, onConnect }: { api: Api; status: Status; onConnect: () => void }) {
   const saved = status.connection;
+  const fixed = status.connection_fixed;
   const [kind, setKind] = useState<Kind>(saved?.kind ?? 'serial');
   const [destination, setDestination] = useState(saved?.kind === 'ssh' ? saved.destination : '');
   const [remotePort, setRemotePort] = useState<number>(saved?.kind === 'ssh' ? saved.remote_port : 2217);
@@ -253,11 +267,11 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
     [api, run],
   );
   useEffect(() => {
-    if (kind === 'serial' && ports === null) void refreshPorts();
+    if (kind === 'serial' && ports === null && !fixed) void refreshPorts();
     // Only when the serial tab is first shown.
   }, [kind]);
 
-  const connection: Connection | null =
+  const chosen: Connection | null =
     kind === 'ssh'
       ? destination.trim()
         ? { kind, destination: destination.trim(), remote_port: remotePort }
@@ -269,6 +283,7 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
         : port
           ? { kind, port }
           : null;
+  const connection = fixed ? saved : chosen;
   const connected = isConnected(status);
   const same = connected && JSON.stringify(connection) === savedKey;
 
@@ -276,17 +291,28 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
     <Card withBorder padding="md">
       <Stack gap="sm">
         <Text fw={600}>Connection</Text>
-        <SegmentedControl
-          size="xs"
-          value={kind}
-          onChange={v => setKind(v as Kind)}
-          data={[
-            { value: 'serial', label: 'Serial port' },
-            { value: 'rfc2217', label: 'RFC 2217' },
-            { value: 'ssh', label: 'SSH' },
-          ]}
-        />
-        {kind === 'serial' && (
+        {fixed && saved ? (
+          <Stack gap={2}>
+            <Text size="xs" c="dimmed">
+              This server's lung
+            </Text>
+            <Text size="sm" ff="monospace" style={{ overflowWrap: 'anywhere' }}>
+              {describe(saved)}
+            </Text>
+          </Stack>
+        ) : (
+          <SegmentedControl
+            size="xs"
+            value={kind}
+            onChange={v => setKind(v as Kind)}
+            data={[
+              { value: 'serial', label: 'Serial port' },
+              { value: 'rfc2217', label: 'RFC 2217' },
+              { value: 'ssh', label: 'SSH' },
+            ]}
+          />
+        )}
+        {!fixed && kind === 'serial' && (
           <Stack gap={6}>
             <Group justify="space-between">
               <Text size="sm">Port</Text>
@@ -315,7 +341,7 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
             </Chip.Group>
           </Stack>
         )}
-        {kind === 'rfc2217' && (
+        {!fixed && kind === 'rfc2217' && (
           <TextInput
             label="Server"
             description="Serial-over-network (RFC 2217) server such as ser2net, as host:port"
@@ -324,7 +350,7 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
             onChange={e => setAddress(e.currentTarget.value)}
           />
         )}
-        {kind === 'ssh' && (
+        {!fixed && kind === 'ssh' && (
           <>
             <TextInput
               label="SSH destination"
@@ -348,7 +374,13 @@ function ConnectionCard({ api, status }: { api: Api; status: Status }) {
             variant={same ? 'default' : 'filled'}
             loading={status.state === 'connecting'}
             disabled={!connection}
-            onClick={() => connection && void run(() => api.connect(connection))}
+            onClick={() =>
+              connection &&
+              void run(async () => {
+                await api.connect(connection);
+                onConnect();
+              })
+            }
           >
             {same ? 'Reconnect' : 'Connect'}
           </Button>
@@ -493,14 +525,6 @@ function LungCard({ api, status }: { api: Api; status: Status }) {
         )}
       </Stack>
     </Card>
-  );
-}
-
-function Unit({ children }: { children: ReactNode }) {
-  return (
-    <Text span c="dimmed" fw={400} size="0.7em">
-      {children}
-    </Text>
   );
 }
 

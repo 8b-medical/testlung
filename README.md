@@ -1,7 +1,7 @@
 # testlung
 
-An unofficial Rust library, command-line tool, and desktop app for Michigan Instruments,
-Inc. test lungs that use the PneuView serial interface. It reads the lung's data stream and
+An unofficial Rust library, command-line tool, desktop app, and web app for Michigan
+Instruments, Inc. test lungs that use the PneuView serial interface. It reads the lung's data stream and
 converts it to pressures using the lung's own check code. With the lung's `.pvl`
 calibration file, it also computes volume. For the supported channels on a Model 3600i
 Single Lung, the pressure and volume calculations match PneuView 1.1.6.
@@ -57,6 +57,29 @@ cd app && bun install && cd ../crates/testlung-app
 cargo tauri build
 ```
 
+## Web app
+
+`testlung serve` can serve the same app to browsers and phones on your network, for
+example from a Raspberry Pi wired to the lung. Build the pages with [Bun](https://bun.sh)
+and start the server:
+
+```sh
+cd app && bun install && bun run build && cd ..
+testlung serve --listen 0.0.0.0 --host bench-pi.local --web app/dist \
+  --settings settings.json --port /dev/ttyUSB0 --fixed
+```
+
+Then open `http://bench-pi.local:7217`.
+
+- `--fixed` limits the server to the lung you name, so nobody can use it to reach other
+  ports or machines. It's required when `--listen` isn't loopback. The server waits for
+  someone to click Connect, because connecting zeros all channels.
+- `--host` allows a name people use for the server; other names are refused. `localhost`
+  and IP addresses always work.
+- There's no sign-in or encryption: anyone who can reach the server can see the readings,
+  zero the channels, and change the settings, which everyone shares. Keep it on a network
+  you trust, never the open internet.
+
 ## Command line
 
 ```sh
@@ -95,7 +118,8 @@ testlung volume SL01234.pvl --compliance 0.10 --pressure 10 20
 
 ## API
 
-The app and `testlung serve` listen on `http://127.0.0.1:7217`, on this computer only.
+The app and `testlung serve` listen on `http://127.0.0.1:7217`, on this computer only
+(see [Web app](#web-app) to serve a network).
 `GET /api` lists the endpoints. For example:
 
 ```sh
@@ -112,9 +136,9 @@ curl http://127.0.0.1:7217/api/latest
 second, and a `sample` message for every frame (100 per second): raw values, filtered
 and unfiltered readings, and volume.
 
-The API only accepts requests addressed to `127.0.0.1` or `localhost`, and browsers only
-from allowed origins (`testlung serve --origin http://localhost:8080`). Scripts and
-`curl` need no origin.
+The API only accepts requests addressed to `localhost`, an IP address, or a `--host` name.
+Browser requests must also come from its own pages or an allowed origin
+(`testlung serve --origin http://localhost:8080`). Scripts and `curl` need no origin.
 
 ## Library
 

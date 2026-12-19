@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Card, Group, Text, useComputedColorScheme } from '@mantine/core';
+import { Card, Flex, Group, Text, useComputedColorScheme } from '@mantine/core';
 import uPlot from 'uplot';
+import { Unit } from './Unit';
 import 'uplot/dist/uPlot.min.css';
 
 /** The last few seconds of samples, shared by the charts. Mutated in place. */
@@ -59,7 +60,7 @@ export function Swatch({ line }: { line: Line }) {
   );
 }
 
-const INK = { light: { axis: '#666666', grid: '#e7e7e7' }, dark: { axis: '#9c9c9c', grid: '#303030' } };
+const INK = { light: { axis: '#666666', grid: '#e7e7e7' }, dark: { axis: '#9c9c9c', grid: '#404040' } };
 
 /**
  * A card with a rolling line chart of `lines` from `history`, one unit on one axis. The
@@ -93,7 +94,7 @@ export function Chart(props: {
         cursor: { drag: { x: false, y: false } },
         scales: { x: { time: false } },
         axes: [
-          { ...axis, label: 'Seconds', values: (_u, ticks) => ticks.map(v => v.toFixed(0)) },
+          { ...axis, label: 'Seconds', incrs: [1, 2, 5, 10] },
           { ...axis, label: unit, size: 56 },
         ],
         series: [
@@ -140,27 +141,34 @@ export function Chart(props: {
 
   return (
     <Card withBorder padding="sm">
-      <Group justify="space-between" mb={4} wrap="nowrap">
-        <Text fw={500} size="sm">
-          {title}
-        </Text>
-        <Group gap="md" wrap="nowrap">
+      {/* Two rows on a phone, hovering or not, so the chart doesn't move under a finger. */}
+      <Flex justify="space-between" mb={4} direction={{ base: 'column', sm: 'row' }}>
+        <Group gap="sm" wrap="nowrap">
+          <Text fw={500} size="sm">
+            {title}
+          </Text>
           {hover && (
             <Text size="sm" c="dimmed" style={{ fontVariantNumeric: 'tabular-nums' }}>
-              {hover.t.toFixed(2)} s
+              {hover.t.toFixed(2)} <Unit size="0.85em">s</Unit>
             </Text>
           )}
+        </Group>
+        <Group gap="sm">
           {lines.map((l, k) => (
             <Group key={l.key} gap={6} wrap="nowrap">
               <Swatch line={l} />
               <Text size="sm" style={{ fontVariantNumeric: 'tabular-nums' }}>
                 {l.label}
-                {hover && `: ${hover.values[k] == null ? '–' : hover.values[k]!.toFixed(digits)} ${unit}`}
+                {hover && (
+                  <>
+                    : {hover.values[k]?.toFixed(digits) ?? '–'} <Unit size="0.85em">{unit}</Unit>
+                  </>
+                )}
               </Text>
             </Group>
           ))}
         </Group>
-      </Group>
+      </Flex>
       <div style={{ position: 'relative' }}>
         <div ref={box} style={{ width: '100%' }} />
         {empty && (

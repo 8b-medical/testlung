@@ -1,6 +1,7 @@
 //! `testlung`: stream a test lung to CSV, serve its API, or check a `.pvl` file.
 
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use testlung::{Calibration, CheckCode, ComplianceSetting, LungSensor, Processor, Zero};
 use testlung_server::connection::{self, RFC2217_PORT};
-use testlung_server::{Connection, DEFAULT_PORT, Engine, Store};
+use testlung_server::{Access, Connection, DEFAULT_PORT, Engine, Store};
 
 #[derive(Parser)]
 #[command(version, about = "Unofficial tool for Michigan Instruments test lungs with the PneuView serial interface")]
@@ -50,12 +51,20 @@ enum Command {
         #[arg(long)]
         seconds: Option<f64>,
     },
-    /// Serve the HTTP and WebSocket API on this machine's loopback until Ctrl+C.
+    /// Serve the HTTP and WebSocket API, and the web app with --web, until Ctrl+C.
     ///
-    /// GET /api lists the endpoints. Settings (connection, check code, .pvl file,
-    /// compliance) are set through the API and saved to --settings.
+    /// GET /api lists the endpoints. Settings (connection, check code, .pvl file, and
+    /// compliance) are set through the API and saved to --settings. Only this computer
+    /// can reach the server unless you change --listen, which needs --fixed. There's no
+    /// sign-in: anyone who can reach the server can use it.
+    ///
+    /// With --port, --rfc2217, --ssh, or --saved, the server connects at start, unless
+    /// --fixed is set.
     Serve {
-        /// Port on 127.0.0.1.
+        /// Address to listen on: 0.0.0.0 for every IPv4 network this machine is on.
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: IpAddr,
+        /// Port to listen on.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         listen_port: u16,
         /// Save settings to this JSON file (and load them at start). Without it, settings
@@ -66,7 +75,17 @@ enum Command {
         /// for more. Requests without an Origin header (scripts, curl) are always allowed.
         #[arg(long = "origin")]
         origins: Vec<String>,
-        /// Connect at start, to this lung or (with --saved) the saved connection.
+        /// A host name people use for this machine, such as bench-pi.local. Repeat for
+        /// more. localhost and IP addresses always work.
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        /// Serve the web app from this folder (app/dist once built).
+        #[arg(long)]
+        web: Option<PathBuf>,
+        /// Allow only the lung connection given here, and wait for someone to click
+        /// Connect instead of connecting at start. Required when --listen isn't loopback.
+        #[arg(long, requires = "OptionalLinkArgs", conflicts_with = "saved")]
+        fixed: bool,
         #[command(flatten)]
         link: OptionalLinkArgs,
         /// Connect at start using the connection in --settings.
@@ -166,10 +185,19 @@ fn main() -> Result<()> {
             };
             stream(&link, check_code, volume, lung_sensor, zero_frames, seconds)
         }
-        Command::Serve { listen_port, settings, origins, link, saved } => {
+        Command::Serve { listen, listen_port, settings, origins, hosts, web, fixed, link, saved } => {
             let OptionalLinkArgs { port, rfc2217, ssh, remote_port } = link;
             let link = connection(port, rfc2217, ssh, remote_port);
-            serve(listen_port, settings, origins, link, saved)
+            let engine = Engine::new(settings.map_or_else(Store::memory, Store::file))?;
+            let start = match link {
+                Some(link) if fixed => {
+                    engine.fix_connection(link);
+                    None
+                }
+                Some(link) => Some(Some(link)),
+                None => saved.then_some(None),
+            };
+            serve((listen, listen_port), engine, &Access { hosts, origins, web }, start)
         }
         Command::Volume { pvl, compliance, pressure } => {
             let cal = Calibration::load(&pvl).with_context(|| format!("loading {}", pvl.display()))?;
@@ -182,31 +210,52 @@ fn main() -> Result<()> {
     }
 }
 
+/// Serve until told to stop. `start` is what to connect to first, if anything:
+/// `Some(None)` is the saved connection.
 #[tokio::main]
 async fn serve(
-    listen_port: u16,
-    settings: Option<PathBuf>,
-    origins: Vec<String>,
-    link: Option<Connection>,
-    saved: bool,
+    listen: (IpAddr, u16),
+    engine: Engine,
+    access: &Access,
+    start: Option<Option<Connection>>,
 ) -> Result<()> {
-    let store = settings.map_or_else(Store::memory, Store::file);
-    let engine = Engine::new(store)?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", listen_port))
+    let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .with_context(|| format!("listening on 127.0.0.1:{listen_port}"))?;
-    eprintln!("testlung API on http://127.0.0.1:{listen_port}/api (Ctrl+C to stop)");
-    if link.is_some() || saved {
+        .with_context(|| format!("listening on {}:{}", listen.0, listen.1))?;
+    let shutdown = stop_signal()?;
+    if let Some(link) = start {
         let e = engine.clone();
         tokio::task::spawn_blocking(move || e.connect(link)).await?.context("connecting")?;
     }
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    testlung_server::serve(listener, engine.clone(), &origins, shutdown).await?;
+    let path = if access.web.is_some() { "/" } else { "/api" };
+    eprintln!("testlung on http://{}{path} (Ctrl+C to stop)", listener.local_addr()?);
+    let served = testlung_server::serve(listener, engine.clone(), access, shutdown).await;
     // Send the lung its stop command.
     tokio::task::spawn_blocking(move || engine.disconnect()).await?;
-    Ok(())
+    served
+}
+
+/// Resolves on Ctrl+C or SIGTERM (how systemd stops a service).
+#[cfg(unix)]
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Resolves on Ctrl+C.
+#[cfg(windows)]
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
 }
 
 fn stream(

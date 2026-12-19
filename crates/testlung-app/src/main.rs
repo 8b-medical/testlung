@@ -8,7 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tauri::{Manager, RunEvent};
-use testlung_server::{APP_ORIGINS, DEFAULT_PORT, Engine, Store};
+use testlung_server::{APP_ORIGINS, Access, DEFAULT_PORT, Engine, Store};
 
 /// The API's base URL, or why it didn't start.
 struct Api(Result<String, String>);
@@ -37,8 +37,9 @@ fn main() {
             let api = match bound {
                 Ok(listener) => {
                     let engine = engine.clone();
+                    let access = Access { origins, ..Default::default() };
                     tauri::async_runtime::spawn(async move {
-                        if let Err(e) = testlung_server::serve(listener, engine, &origins, std::future::pending()).await
+                        if let Err(e) = testlung_server::serve(listener, engine, &access, std::future::pending()).await
                         {
                             eprintln!("testlung API stopped: {e:#}");
                         }

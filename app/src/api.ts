@@ -12,6 +12,7 @@ export interface Status {
   state: LinkState;
   error: string | null;
   connection: Connection | null;
+  connection_fixed: boolean;
   frames: number;
   bad_frames: number;
   frame_rate_hz: number;
@@ -52,13 +53,16 @@ export interface SettingsPatch {
   lung_sensor?: Sensor;
 }
 
-/** Where the API is: asked of the desktop app, or `?api=` in a browser. */
+/**
+ * Where the API is: asked of the desktop app, or the server this page came from. With
+ * `bun run dev`, the usual local server.
+ */
 export async function apiBase(): Promise<string> {
   if ('__TAURI_INTERNALS__' in window) {
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke<string>('api_base');
   }
-  return new URLSearchParams(location.search).get('api') ?? 'http://127.0.0.1:7217';
+  return import.meta.env.DEV ? 'http://127.0.0.1:7217' : location.origin;
 }
 
 export class Api {

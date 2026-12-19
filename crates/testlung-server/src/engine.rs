@@ -64,6 +64,8 @@ pub struct Status {
     pub error: Option<String>,
     /// The connection in use, or the one that will be used.
     pub connection: Option<Connection>,
+    /// Whether `connection` is the only one allowed.
+    pub connection_fixed: bool,
     /// Good frames since connecting.
     pub frames: u64,
     /// Bad frames and resyncs since connecting.
@@ -193,6 +195,7 @@ struct Inner {
 
 struct Shared {
     settings: Settings,
+    connection_fixed: bool,
     /// Bumped on every settings change, so the reader rebuilds its processor.
     generation: u64,
     state: State,
@@ -219,6 +222,7 @@ impl Engine {
         Ok(Self(Arc::new(Inner {
             shared: Mutex::new(Shared {
                 settings,
+                connection_fixed: false,
                 generation: 0,
                 state: State::Disconnected,
                 error: None,
@@ -258,9 +262,23 @@ impl Engine {
         let _ = self.0.events.send(Event::Status(status_of(shared)));
     }
 
+    /// Use only `connection` from now on. Doesn't connect.
+    pub fn fix_connection(&self, connection: Connection) {
+        let mut shared = self.lock();
+        shared.settings.connection = Some(connection);
+        shared.connection_fixed = true;
+        self.publish_status(&shared);
+    }
+
     /// Connect, replacing any current link. With `None`, reuse the saved connection.
     /// Blocks while the old link closes (up to about half a second).
     pub fn connect(&self, connection: Option<Connection>) -> Result<Status, Refused> {
+        {
+            let shared = self.lock();
+            if shared.connection_fixed && connection.is_some() && connection != shared.settings.connection {
+                return Err(Refused::Invalid("this server is fixed to one lung connection".into()));
+            }
+        }
         self.disconnect();
         let mut shared = self.lock();
         if let Some(c) = connection {
@@ -511,6 +529,7 @@ fn status_of(shared: &Shared) -> Status {
         state: shared.state,
         error: shared.error.clone(),
         connection: s.connection.clone(),
+        connection_fixed: shared.connection_fixed,
         frames: shared.frames,
         bad_frames: shared.bad_frames,
         frame_rate_hz: (shared.frame_rate_hz * 10.0).round() / 10.0,

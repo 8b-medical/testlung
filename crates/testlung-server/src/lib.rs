@@ -2,22 +2,27 @@
 //!
 //! [`Engine`] runs the lung: it opens a [`Connection`] (serial port, RFC 2217 server, or
 //! RFC 2217 through an SSH tunnel), zeros, converts, and filters each frame, and
-//! publishes status and samples. [`serve`] puts it on HTTP. The server only listens on
-//! loopback and only answers requests addressed to a loopback host name, so web pages
-//! can't reach it unless their origin is allowed.
+//! publishes status and samples. [`serve`] puts it on HTTP, with the web app if
+//! [`Access`] names one. It answers only known host names, and only web pages of its own
+//! or an allowed origin. There is no sign-in, so beyond loopback the engine must be fixed to
+//! one connection.
 //!
 //! Not a medical device. For bench testing only.
 
 #![warn(missing_docs)]
 
+mod access;
 mod api;
 pub mod connection;
 pub mod engine;
 pub mod settings;
 
+use std::net::IpAddr;
+
 use anyhow::{Result, bail};
 use tokio::net::TcpListener;
 
+pub use access::Access;
 pub use api::router;
 pub use connection::Connection;
 pub use engine::{Engine, Event, SampleMessage, State, Status};
@@ -29,19 +34,43 @@ pub const DEFAULT_PORT: u16 = 7217;
 /// Origins of the desktop app's web view, on each platform.
 pub const APP_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
 
-/// Serve the API on `listener` until `shutdown` resolves. `origins` are the browser
-/// origins allowed to call it.
+/// Serve the API on `listener` until `shutdown` resolves.
+///
+/// Fails if `listener` isn't on loopback and the engine would let callers choose the
+/// connection, which could reach any port or host this machine can.
 pub async fn serve(
     listener: TcpListener,
     engine: Engine,
-    origins: &[String],
+    access: &Access,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        bail!("the API only listens on loopback (127.0.0.1 or ::1), not {}", addr.ip());
-    }
-    let app = router(engine, addr.port(), origins);
+    check_exposure(listener.local_addr()?.ip(), &engine, access)?;
+    let app = router(engine, access);
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
     Ok(())
+}
+
+/// Refuse to serve on `ip` unless the settings are safe there.
+fn check_exposure(ip: IpAddr, engine: &Engine, access: &Access) -> Result<()> {
+    access.validate()?;
+    if !ip.is_loopback() && !engine.status().connection_fixed {
+        bail!("listening on {ip} needs a fixed connection; without one, use 127.0.0.1");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beyond_loopback_needs_a_fixed_connection() {
+        let engine = Engine::new(Store::memory()).unwrap();
+        let check = |ip: &str| check_exposure(ip.parse().unwrap(), &engine, &Access::default());
+        assert!(check("127.0.0.1").is_ok());
+        assert!(check("0.0.0.0").is_err());
+        assert!(check("::").is_err());
+        engine.fix_connection(Connection::Rfc2217 { address: "127.0.0.1:2217".into() });
+        assert!(check("0.0.0.0").is_ok());
+    }
 }

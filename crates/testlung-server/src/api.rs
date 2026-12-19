@@ -1,13 +1,11 @@
 //! HTTP and WebSocket routes.
 
-use std::sync::Arc;
-
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, Request, State};
-use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::extract::{Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
@@ -15,29 +13,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::access::{self, Access, Guard};
 use crate::connection::Connection;
 use crate::engine::{Engine, Event, Refused, SettingsPatch, Status};
 
-/// Who may call the API: requests must name the server by a loopback host (which stops
-/// DNS rebinding), and browsers must come from an allowed origin.
-#[derive(Clone)]
-struct Guard {
-    hosts: Arc<Vec<String>>,
-    origins: Arc<Vec<String>>,
-}
-
-/// Build the router for a server listening on `port`. `origins` are the web origins
-/// allowed to call it from a browser (the desktop app's, and any dev server's).
-pub fn router(engine: Engine, port: u16, origins: &[String]) -> Router {
-    let hosts = ["127.0.0.1", "localhost", "[::1]"].iter().map(|h| format!("{h}:{port}")).collect();
-    let guard = Guard { hosts: Arc::new(hosts), origins: Arc::new(origins.to_vec()) };
+/// Build the router: the API, plus the web app if `access` has one.
+pub fn router(engine: Engine, access: &Access) -> Router {
+    let guard = Guard::new(access);
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins.iter().filter_map(|o| HeaderValue::from_str(o).ok())))
+        .allow_origin(AllowOrigin::list(access.origins.iter().filter_map(|o| HeaderValue::from_str(o).ok())))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([CONTENT_TYPE]);
 
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api", get(index))
         .route("/api/status", get(status))
@@ -49,27 +40,15 @@ pub fn router(engine: Engine, port: u16, origins: &[String]) -> Router {
         .route("/api/settings", patch(settings))
         .route("/api/pvl", put(set_pvl).delete(clear_pvl))
         .route("/api/stream", get(stream))
-        .with_state(engine)
-        .layer(cors)
-        .layer(middleware::from_fn_with_state(guard, check))
-}
-
-async fn check(State(guard): State<Guard>, request: Request, next: Next) -> Response {
-    if let Some(refusal) = refuse(&guard, &request) {
-        return (StatusCode::FORBIDDEN, refusal).into_response();
+        .with_state(engine);
+    if let Some(web) = &access.web {
+        // Browsers check for a new version each time; unchanged files answer 304.
+        let files = Router::new()
+            .fallback_service(ServeDir::new(web))
+            .layer(SetResponseHeaderLayer::overriding(CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+        app = app.fallback_service(files);
     }
-    next.run(request).await
-}
-
-fn refuse(guard: &Guard, request: &Request) -> Option<&'static str> {
-    let header = |name| request.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok());
-    if !header(HOST).is_some_and(|h| guard.hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
-        return Some("use 127.0.0.1 or localhost as the host");
-    }
-    match header(ORIGIN) {
-        Some(origin) if !guard.origins.iter().any(|o| o == origin) => Some("this origin may not call the testlung API"),
-        _ => None,
-    }
+    app.layer(cors).layer(middleware::from_fn_with_state(guard, access::check_source))
 }
 
 /// An error as JSON: `{"error": "..."}`.

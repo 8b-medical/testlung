@@ -5,12 +5,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use testlung::Frame;
 use testlung_server::engine::SettingsPatch;
-use testlung_server::{Connection, Engine, State, Store, router};
+use testlung_server::{Access, Connection, Engine, State, Store, router};
 use tower::ServiceExt;
 
 const IAC: u8 = 255;
@@ -98,23 +99,74 @@ fn rejects_bad_settings() {
     assert!(engine.set_pvl("x.pvl".into(), "1 2 3".into()).is_err());
 }
 
-async fn call(host: &str, origin: Option<&str>) -> StatusCode {
+#[test]
+fn fixed_connection_refuses_others() {
+    let ours = Connection::Rfc2217 { address: "127.0.0.1:1".into() };
     let engine = Engine::new(Store::memory()).unwrap();
-    let app = router(engine, 7217, &["http://tauri.localhost".into()]);
-    let mut req = Request::get("/api/status").header("host", host);
-    if let Some(o) = origin {
-        req = req.header("origin", o);
+    engine.fix_connection(ours.clone());
+    assert_eq!(engine.status().state, State::Disconnected);
+    assert!(engine.connect(Some(Connection::Serial { port: "COM1".into() })).is_err());
+    assert_eq!(engine.status().connection, Some(ours.clone()));
+    assert!(engine.connect(Some(ours)).is_ok());
+    assert!(engine.connect(None).is_ok());
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let res = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = res.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    (parts.status, parts.headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn app(access: &Access) -> Router {
+    router(Engine::new(Store::memory()).unwrap(), access)
+}
+
+fn get(path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut req = Request::get(path);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
     }
-    let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-    let status = res.status();
-    let _ = res.into_body().collect().await.unwrap();
-    status
+    req.body(Body::empty()).unwrap()
 }
 
 #[tokio::test]
-async fn only_loopback_hosts_and_allowed_origins() {
-    assert_eq!(call("127.0.0.1:7217", None).await, StatusCode::OK);
-    assert_eq!(call("localhost:7217", Some("http://tauri.localhost")).await, StatusCode::OK);
-    assert_eq!(call("evil.example:7217", None).await, StatusCode::FORBIDDEN);
-    assert_eq!(call("127.0.0.1:7217", Some("https://evil.example")).await, StatusCode::FORBIDDEN);
+async fn only_known_hosts_and_origins() {
+    let app = app(&Access {
+        hosts: vec!["bench-pi.local".into()],
+        origins: vec!["http://tauri.localhost".into()],
+        ..Default::default()
+    });
+    for (host, origin, want) in [
+        ("127.0.0.1:7217", None, StatusCode::OK),
+        ("[::1]:7217", None, StatusCode::OK),
+        ("Bench-Pi.local:7217", Some("http://bench-pi.local:7217"), StatusCode::OK),
+        ("localhost:7217", Some("http://tauri.localhost"), StatusCode::OK),
+        ("evil.example:7217", None, StatusCode::FORBIDDEN),
+        ("evil.example:7217", Some("http://evil.example:7217"), StatusCode::FORBIDDEN),
+        ("127.0.0.1:7217", Some("https://evil.example"), StatusCode::FORBIDDEN),
+        ("127.0.0.1:7217", Some("http://127.0.0.1:8080"), StatusCode::FORBIDDEN),
+        ("127.0.0.1:7217", Some("null"), StatusCode::FORBIDDEN),
+    ] {
+        let mut headers = vec![("host", host)];
+        headers.extend(origin.map(|o| ("origin", o)));
+        assert_eq!(send(&app, get("/api/status", &headers)).await.0, want, "{host} {origin:?}");
+    }
+}
+
+#[tokio::test]
+async fn serves_the_web_app() {
+    let dir = std::env::temp_dir().join(format!("testlung-web-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<title>testlung</title>").unwrap();
+    let app = app(&Access { web: Some(dir.clone()), ..Default::default() });
+    let host = ("host", "10.0.0.5:7217");
+    let (status, headers, body) = send(&app, get("/", &[host])).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "<title>testlung</title>"));
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert_eq!(send(&app, get("/missing.js", &[host])).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, get("/api/status", &[host])).await.0, StatusCode::OK);
+    assert_eq!(send(&app, get("/", &[("host", "evil.example")])).await.0, StatusCode::FORBIDDEN);
+    std::fs::remove_file(dir.join("index.html")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
