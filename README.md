@@ -132,9 +132,15 @@ curl -X POST http://127.0.0.1:7217/api/connect -H 'content-type: application/jso
 curl http://127.0.0.1:7217/api/latest
 ```
 
-`GET /api/stream` is a WebSocket that sends a `status` message on changes and every
-second, and a `sample` message for every frame (100 per second): raw values, filtered
-and unfiltered readings, and volume.
+`GET /api/stream` is a WebSocket. It starts with a `status` message and a `history`
+message holding the current time `t` and the last 11 seconds of `samples`, oldest first.
+After that, it sends a `sample` message for every frame (100 per second): `t`, raw values,
+filtered and unfiltered readings, and volume. Times are in seconds since the lung
+connected.
+
+A client that falls too far behind gets fresh `status` and `history` messages; the new
+`history` replaces the samples it has. A `status` message also comes on every change, and
+every second while streaming.
 
 The API only accepts requests addressed to `localhost`, an IP address, or a `--host` name.
 Browser requests must also come from its own pages or an allowed origin

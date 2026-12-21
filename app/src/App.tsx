@@ -20,7 +20,8 @@ import {
   Title,
 } from '@mantine/core';
 import { Api, apiBase, type Connection, type LinkState, type Port, type Sample, type Status } from './api';
-import { Chart, clearHistory, newHistory, pushHistory, Swatch, type Line } from './Chart';
+import { Chart, Swatch, type Line } from './Chart';
+import { History } from './history';
 import { Unit } from './Unit';
 
 const COMPLIANCE = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1];
@@ -62,7 +63,7 @@ export function App() {
   const [setup, setSetup] = useState(false);
   const [sample, setSample] = useState<Sample | null>(null);
   const latest = useRef<Sample | null>(null);
-  const history = useMemo(() => newHistory(['proximal', 'lung', 'volume']), []);
+  const history = useMemo(() => new History(['proximal', 'lung', 'volume']), []);
 
   useEffect(() => {
     apiBase()
@@ -72,20 +73,31 @@ export function App() {
 
   useEffect(() => {
     if (!api) return;
+    const push = (s: Sample) => {
+      if (s.reading) {
+        history.push(s.t, {
+          proximal: s.reading.proximal_cmh2o,
+          lung: s.reading.lung_cmh2o,
+          volume: s.volume_ml,
+        });
+      }
+    };
     return api.stream(e => {
       if (e.type === 'status') {
         setStatus(e);
         if (!isLive(e)) latest.current = null;
-        if (e.state === 'connecting') clearHistory(history);
+        if (e.state === 'connecting') history.clear();
+        history.running = isConnected(e);
+      } else if (e.type === 'history') {
+        // After a disconnect there's nothing to send: keep showing the last readings.
+        if (e.t === null || e.samples.length === 0) return;
+        history.clear();
+        e.samples.forEach(push);
+        history.arrived(e.t, performance.now() / 1000);
       } else {
+        history.arrived(e.t, performance.now() / 1000);
         latest.current = e;
-        if (e.reading) {
-          pushHistory(history, e.t, {
-            proximal: e.reading.proximal_cmh2o,
-            lung: e.reading.lung_cmh2o,
-            volume: e.volume_ml ?? NaN,
-          });
-        }
+        push(e);
       }
     }, setOnline);
   }, [api, history]);

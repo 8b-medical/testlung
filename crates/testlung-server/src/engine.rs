@@ -1,5 +1,6 @@
 //! Runs one lung: a reader thread per connection, readings out on a broadcast channel.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,6 +11,7 @@ use serde::Serialize;
 use testlung::{Calibration, CheckCode, ComplianceSetting, Frame, Processor, Reading, Zero};
 use tokio::sync::broadcast;
 
+use crate::clock::FrameClock;
 use crate::connection::{self, Connection};
 use crate::settings::{PvlFile, Sensor, Settings, Store};
 
@@ -17,6 +19,8 @@ use crate::settings::{PvlFile, Sensor, Settings, Store};
 const RESTART_EVERY: Duration = Duration::from_secs(1);
 /// Push a status update at least this often while streaming.
 const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// How many samples to keep for new and returning listeners: about 11 seconds.
+const KEEP_SAMPLES: usize = 1100;
 
 /// What the link is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -115,7 +119,7 @@ impl From<Reading> for Units {
 pub struct SampleMessage {
     /// Frame number since connecting, counting from 0.
     pub seq: u64,
-    /// Seconds since connecting.
+    /// Seconds since connecting, evenly spaced to match the lung's frame rate.
     pub t: f64,
     /// The five raw values, `v0`–`v4`.
     pub raw: [u16; 5],
@@ -133,6 +137,14 @@ pub struct SampleMessage {
 pub enum Event {
     /// The status changed.
     Status(Status),
+    /// The last few seconds of samples, oldest first, replacing any sent before. Sent when
+    /// a client connects, and again if it falls too far behind.
+    History {
+        /// Seconds since connecting, now. `null` if not connected since the server started.
+        t: Option<f64>,
+        /// The samples.
+        samples: Vec<SampleMessage>,
+    },
     /// A frame arrived.
     Sample(SampleMessage),
 }
@@ -205,7 +217,10 @@ struct Shared {
     frame_rate_hz: f64,
     zero: Option<Zero>,
     rezero: bool,
-    latest: Option<SampleMessage>,
+    /// The last `KEEP_SAMPLES` samples, oldest first.
+    recent: VecDeque<SampleMessage>,
+    /// When the current or last connection started: `t` = 0.
+    started: Option<Instant>,
     run: Option<Run>,
 }
 
@@ -231,7 +246,8 @@ impl Engine {
                 frame_rate_hz: 0.0,
                 zero: None,
                 rezero: false,
-                latest: None,
+                recent: VecDeque::new(),
+                started: None,
                 run: None,
             }),
             events,
@@ -250,12 +266,18 @@ impl Engine {
 
     /// The most recent frame, if streaming.
     pub fn latest(&self) -> Option<SampleMessage> {
-        self.lock().latest.clone()
+        self.lock().recent.back().cloned()
     }
 
-    /// Status changes and samples from now on.
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.0.events.subscribe()
+    /// The status and recent samples, then a receiver for everything after them.
+    pub fn subscribe(&self) -> ([Event; 2], broadcast::Receiver<Event>) {
+        // Samples are sent under this lock too, so none is missed or repeated.
+        let shared = self.lock();
+        let history = Event::History {
+            t: shared.started.map(|t0| t0.elapsed().as_secs_f64()),
+            samples: shared.recent.iter().cloned().collect(),
+        };
+        ([Event::Status(status_of(&shared)), history], self.0.events.subscribe())
     }
 
     fn publish_status(&self, shared: &Shared) {
@@ -314,7 +336,7 @@ impl Engine {
         let mut shared = self.lock();
         shared.state = State::Disconnected;
         shared.error = None;
-        shared.latest = None;
+        shared.recent.clear();
         self.publish_status(&shared);
         status_of(&shared)
     }
@@ -407,7 +429,8 @@ impl Engine {
             shared.frame_rate_hz = 0.0;
             shared.zero = None;
             shared.rezero = false;
-            shared.latest = None;
+            shared.recent.clear();
+            shared.started = None;
         }
         let mut link = match connection::open(&connection) {
             Ok(link) => link,
@@ -422,8 +445,10 @@ impl Engine {
         self.set_state(State::Zeroing, None);
 
         let t0 = Instant::now();
+        self.lock().started = Some(t0);
         let mut last_start = t0;
         let mut last_status = t0;
+        let mut clock = FrameClock::new();
         let mut rate_window = (t0, 0u64);
         let mut zeroing: Vec<Frame> = Vec::new();
         let mut processor: Option<Processor> = None;
@@ -482,13 +507,16 @@ impl Engine {
             let sample = processor.as_mut().map(|p| p.process(frame));
             let message = SampleMessage {
                 seq,
-                t: (now - t0).as_secs_f64(),
+                t: clock.tick((now - t0).as_secs_f64()),
                 raw: frame.raw,
                 reading: sample.map(|s| s.reading.into()),
                 unfiltered: sample.map(|s| s.unfiltered.into()),
                 volume_ml: sample.and_then(|s| s.volume_ml),
             };
-            shared.latest = Some(message.clone());
+            if shared.recent.len() == KEEP_SAMPLES {
+                shared.recent.pop_front();
+            }
+            shared.recent.push_back(message.clone());
             let state = if shared.zero.is_some() { State::Streaming } else { State::Zeroing };
             if shared.state != state || shared.error.is_some() || now - last_status >= STATUS_EVERY {
                 shared.state = state;
@@ -496,7 +524,6 @@ impl Engine {
                 last_status = now;
                 self.publish_status(&shared);
             }
-            drop(shared);
             let _ = self.0.events.send(Event::Sample(message));
         }
 

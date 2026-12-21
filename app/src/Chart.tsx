@@ -1,41 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Card, Flex, Group, Text, useComputedColorScheme } from '@mantine/core';
 import uPlot from 'uplot';
+import { type History, WINDOW_S } from './history';
 import { Unit } from './Unit';
 import 'uplot/dist/uPlot.min.css';
-
-/** The last few seconds of samples, shared by the charts. Mutated in place. */
-export interface History {
-  version: number;
-  t: number[];
-  series: Record<string, number[]>;
-}
-
-export const WINDOW_S = 10;
-
-export function newHistory(keys: string[]): History {
-  return { version: 0, t: [], series: Object.fromEntries(keys.map(k => [k, []])) };
-}
-
-export function clearHistory(h: History) {
-  h.t.length = 0;
-  for (const arr of Object.values(h.series)) arr.length = 0;
-  h.version++;
-}
-
-export function pushHistory(h: History, t: number, values: Record<string, number>) {
-  // Time restarts at 0 on every connection.
-  if (h.t.length > 0 && t < h.t[h.t.length - 1]) clearHistory(h);
-  h.t.push(t);
-  for (const [k, arr] of Object.entries(h.series)) arr.push(values[k]);
-  // Keep a little more than the window so the left edge never shows a gap.
-  const cut = h.t.findIndex(x => x >= t - WINDOW_S - 0.5);
-  if (cut > 0) {
-    h.t.splice(0, cut);
-    for (const arr of Object.values(h.series)) arr.splice(0, cut);
-  }
-  h.version++;
-}
 
 export interface Line {
   key: string;
@@ -63,7 +31,8 @@ export function Swatch({ line }: { line: Line }) {
 const INK = { light: { axis: '#666666', grid: '#e7e7e7' }, dark: { axis: '#9c9c9c', grid: '#404040' } };
 
 /**
- * A card with a rolling line chart of `lines` from `history`, one unit on one axis. The
+ * A card with a line chart of `lines` from `history`, one unit on one axis. It scrolls in
+ * real time, however unevenly the samples arrive; late ones fill in where they belong. The
  * header names each line; hovering shows the values under the cursor there.
  */
 export function Chart(props: {
@@ -90,6 +59,8 @@ export function Chart(props: {
       {
         width: el.clientWidth,
         height,
+        // Whole-pixel rounding would make a slow scroll jitter.
+        pxAlign: 0,
         legend: { show: false },
         cursor: { drag: { x: false, y: false } },
         scales: { x: { time: false } },
@@ -118,11 +89,12 @@ export function Chart(props: {
       el,
     );
 
-    let seen = -1;
-    let frame = requestAnimationFrame(function draw() {
-      if (history.version !== seen) {
-        seen = history.version;
-        const end = history.t.at(-1) ?? WINDOW_S;
+    let drawn = { version: -1, end: -1 };
+    let frame = requestAnimationFrame(function draw(now) {
+      const { version } = history;
+      const end = history.end(now / 1000);
+      if (version !== drawn.version || end !== drawn.end) {
+        drawn = { version, end };
         plot.batch(() => {
           plot.setData([history.t, ...lines.map(l => history.series[l.key])] as uPlot.AlignedData);
           plot.setScale('x', { min: Math.max(0, end - WINDOW_S), max: Math.max(WINDOW_S, end) });

@@ -13,6 +13,7 @@
 
 mod access;
 mod api;
+mod clock;
 pub mod connection;
 pub mod engine;
 pub mod settings;
@@ -20,6 +21,7 @@ pub mod settings;
 use std::net::IpAddr;
 
 use anyhow::{Result, bail};
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 
 pub use access::Access;
@@ -46,6 +48,12 @@ pub async fn serve(
 ) -> Result<()> {
     check_exposure(listener.local_addr()?.ip(), &engine, access)?;
     let app = router(engine, access);
+    // Send each sample at once instead of holding it until the last one is acknowledged.
+    let listener = listener.tap_io(|stream| {
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("testlung: samples may arrive in bursts: {e}");
+        }
+    });
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
     Ok(())
 }

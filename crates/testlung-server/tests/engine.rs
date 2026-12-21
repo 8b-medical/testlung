@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use testlung::Frame;
 use testlung_server::engine::SettingsPatch;
-use testlung_server::{Access, Connection, Engine, State, Store, router};
+use testlung_server::{Access, Connection, Engine, Event, State, Store, router};
 use tower::ServiceExt;
 
 const IAC: u8 = 255;
@@ -74,6 +74,30 @@ fn streams_zeroes_and_converts() {
     assert_eq!(sample.reading.unwrap().lung_cmh2o, 0.0);
     assert_eq!(sample.volume_ml, None);
     assert_eq!(engine.disconnect().state, State::Disconnected);
+}
+
+#[test]
+fn history_continues_into_live_samples() {
+    let addr = fake_lung(Frame { raw: [600, 850, 0, 70, 80] });
+    let engine = Engine::new(Store::memory()).unwrap();
+    engine.connect(Some(Connection::Rfc2217 { address: addr.to_string() })).unwrap();
+    wait_for(&engine, "some history", |e| e.latest().is_some_and(|s| s.seq >= 30));
+    let ([status, history], mut events) = engine.subscribe();
+    assert!(matches!(status, Event::Status(_)));
+    let Event::History { t: Some(t), mut samples } = history else { panic!("{history:?}") };
+    assert!((t - samples.last().unwrap().t).abs() < 0.1);
+    while samples.len() < 60 {
+        if let Event::Sample(s) = events.blocking_recv().unwrap() {
+            samples.push(s);
+        }
+    }
+    for (i, s) in samples.iter().enumerate() {
+        assert_eq!(s.seq, i as u64);
+        assert!(i == 0 || s.t > samples[i - 1].t);
+    }
+    engine.disconnect();
+    let ([_, history], _) = engine.subscribe();
+    assert!(matches!(history, Event::History { samples, .. } if samples.is_empty()));
 }
 
 #[test]

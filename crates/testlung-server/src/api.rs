@@ -91,7 +91,7 @@ async fn index() -> Json<serde_json::Value> {
             "PATCH /api/settings": "{\"check_code\": \"SL01234 40000 40000 28000 2500\" | null, \"compliance\": 0.10, \"lung_sensor\": \"v1\" | \"v2\", \"zero_frames\": 10}",
             "PUT /api/pvl?name=FILE.pvl": "the .pvl file as the request body",
             "DELETE /api/pvl": "forget the .pvl file",
-            "GET /api/stream": "WebSocket: {\"type\":\"status\",...} on changes and every second, {\"type\":\"sample\",...} per frame (100 per second)"
+            "GET /api/stream": "WebSocket: {\"type\":\"status\",...} on changes and every second, {\"type\":\"history\",\"t\":12.3,\"samples\":[...]} with the last 11 seconds at the start, {\"type\":\"sample\",...} per frame (100 per second)"
         }
     }))
 }
@@ -171,8 +171,8 @@ async fn stream(State(engine): State<Engine>, ws: WebSocketUpgrade) -> Response 
 }
 
 async fn pump(mut socket: WebSocket, engine: Engine) {
-    let mut events = engine.subscribe();
-    if send(&mut socket, &Event::Status(engine.status())).await.is_err() {
+    let (start, mut events) = engine.subscribe();
+    if send_all(&mut socket, &start).await.is_err() {
         return;
     }
     loop {
@@ -183,8 +183,14 @@ async fn pump(mut socket: WebSocket, engine: Engine) {
                         break;
                     }
                 }
-                // A slow client misses samples rather than stalling the others.
-                Err(RecvError::Lagged(_)) => {}
+                // A client too slow to keep up skips ahead rather than stalling the others.
+                Err(RecvError::Lagged(_)) => {
+                    let (start, next) = engine.subscribe();
+                    events = next;
+                    if send_all(&mut socket, &start).await.is_err() {
+                        break;
+                    }
+                }
                 Err(RecvError::Closed) => break,
             },
             incoming = socket.recv() => match incoming {
@@ -193,6 +199,13 @@ async fn pump(mut socket: WebSocket, engine: Engine) {
             },
         }
     }
+}
+
+async fn send_all(socket: &mut WebSocket, events: &[Event]) -> Result<(), axum::Error> {
+    for event in events {
+        send(socket, event).await?;
+    }
+    Ok(())
 }
 
 async fn send(socket: &mut WebSocket, event: &Event) -> Result<(), axum::Error> {

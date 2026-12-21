@@ -40,7 +40,10 @@ export interface Sample {
   volume_ml: number | null;
 }
 
-export type Event = ({ type: 'status' } & Status) | ({ type: 'sample' } & Sample);
+export type Event =
+  | ({ type: 'status' } & Status)
+  | { type: 'history'; t: number | null; samples: Sample[] }
+  | ({ type: 'sample' } & Sample);
 
 export interface Port {
   name: string;
